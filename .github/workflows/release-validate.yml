@@ -57,20 +57,6 @@ on:
         type: string
         required: false
         default: ""
-      fork:
-        description: >-
-          True when this run validates a pull request from a fork after the
-          maintainer approved it (the dispatcher's pull_request_target leg). The
-          contributor's code then executes in this job and can reach whatever
-          the job holds -- the App private key, the Claude OAuth token and
-          CLAUDE_REVIEW_PAT are the accepted residual. This mode keeps
-          everything else out: only those three secrets are passed, no turbo
-          or registry credentials, no OIDC token, no remote or embedded turbo
-          cache, no persisted git credential, and every Actions-cache entry
-          saved during the run is purged afterwards.
-        type: boolean
-        required: false
-        default: false
     secrets:
       # Absent on pull_request runs from forks. Without it the validate job
       # cannot create check runs (GITHUB_TOKEN is read-only there), so it
@@ -91,8 +77,10 @@ jobs:
   pre-publish:
     name: Pre-Publish Validation
     runs-on: ${{ inputs.runner }}
+    # Each job needs its own group: pre-publish and validate run side by side
+    # in one validation pass, and a shared group would cancel one of them.
     concurrency:
-      group: release-${{ github.event.pull_request.number || github.sha }}
+      group: silk-pre-publish-${{ github.event.pull_request.number || github.sha }}
       cancel-in-progress: true
     if: inputs.phase == 'validation'
     env:
@@ -111,10 +99,6 @@ jobs:
         id: runtime
         uses: savvy-web/silk-runtime-action@v2
         with:
-          # No turbo-api here. This file also runs as the fork-validation leg
-          # under pull_request_target, where an id-token grant would let a
-          # contributor's code sign in to the hosted cache as the base branch.
-          # Its jobs use the embedded server on the GitHub Actions cache.
           turbo-cache: auto
 
       - name: Pre-publish validation
@@ -134,7 +118,7 @@ jobs:
     name: Code Validation
     runs-on: ${{ inputs.runner }}
     concurrency:
-      group: release-${{ github.event.pull_request.number || github.sha }}
+      group: silk-validate-${{ github.event.pull_request.number || github.sha }}
       cancel-in-progress: true
     env:
       TURBO_TELEMETRY_DISABLED: "1"
@@ -162,7 +146,7 @@ jobs:
         with:
           client-id: ${{ vars.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          permission-contents: ${{ inputs.fork && 'read' || 'write' }}
+          permission-contents: write
           permission-pull-requests: write
           permission-issues: write
           permission-actions: read
@@ -178,14 +162,6 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token || github.token }}
-          # A fork run must not leave the token in .git/config where the
-          # contributor's test process could read it; later fetches of the base
-          # branch run anonymously, which works on public repositories.
-          persist-credentials: ${{ !inputs.fork }}
-          # actions/checkout refuses a fork head under pull_request_target
-          # unless told the risk is accepted. It is: this job runs only after
-          # the maintainer approved the fork-review environment deployment.
-          allow-unsafe-pr-checkout: ${{ inputs.fork }}
           submodules: true
 
       # Fail-fast: if check creation fails (GitHub flakiness), the job stops here.
@@ -360,9 +336,7 @@ jobs:
         id: runtime
         uses: savvy-web/silk-runtime-action@v2
         with:
-          # Fork mode: no embedded turbo cache either, so no turbo artifact is
-          # written to the Actions cache under the base branch's scope.
-          turbo-cache: ${{ inputs.fork && 'off' || 'auto' }}
+          turbo-cache: auto
 
       - name: Detect package manager
         id: pm
@@ -589,12 +563,10 @@ jobs:
 
       # Content-hashed entries keep a stale cache correct, only slower, but the
       # manifest only grows within one lockfile's lifetime: past the cap the
-      # cache is dropped and the next run on that lockfile starts cold. A fork
-      # run never saves, so a contributor's code cannot seed a cache that a
-      # later run on the base branch restores.
+      # cache is dropped and the next run on that lockfile starts cold.
       - name: Cap Vitest module cache
         id: vitest-cache-cap
-        if: always() && !inputs.fork
+        if: always()
         env:
           CACHE_DIR: ${{ steps.vitest-cache.outputs.path }}
           CAP_MB: "256"
@@ -1593,8 +1565,7 @@ jobs:
     runs-on: ${{ inputs.runner }}
     if: always()
     # No `actions: write` here: a nested job may not request a permission the
-    # top-level caller did not grant, and callers grant none for actions. The
-    # fork-mode cache purge below uses an App token instead.
+    # top-level caller did not grant, and callers grant none for actions.
     permissions:
       checks: write
     env:
@@ -1668,41 +1639,3 @@ jobs:
             }
 
             console.log('All in-progress checks resolved as neutral');
-
-      # The runtime action's post-step saves node_modules, the package store and
-      # .turbo to the Actions cache at the END of the validate job, scoped to
-      # github.ref -- on pull_request_target that is the base branch, which every
-      # later internal run restores from. Contributor code ran before that save,
-      # so purge everything this ref's scope gained while the run was in flight.
-      - name: Generate GitHub App token for the cache purge
-        id: purge-token
-        if: always() && inputs.fork && env.HAS_APP_KEY == 'true'
-        uses: actions/create-github-app-token@v3
-        with:
-          client-id: ${{ vars.APP_CLIENT_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-          permission-actions: write
-
-      - name: Purge caches written during a fork run
-        if: always() && inputs.fork
-        env:
-          GH_TOKEN: ${{ steps.purge-token.outputs.token }}
-        run: |
-          set -euo pipefail
-          if [ -z "${GH_TOKEN}" ]; then
-            echo "::error::No App token with actions:write for the cache purge -- grant the GitHub App the Actions (write) repository permission. Cache entries this fork run saved under ${GITHUB_REF} were NOT removed."
-            exit 1
-          fi
-          STARTED=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq '.run_started_at')
-          echo "Run started at ${STARTED}; ref ${GITHUB_REF}"
-          gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/caches?ref=${GITHUB_REF}&per_page=100" \
-            --jq ".actions_caches[] | select(.created_at >= \"${STARTED}\") | \"\(.id)\t\(.key)\"" \
-            > "$RUNNER_TEMP/fork-caches.tsv" || true
-          if [ ! -s "$RUNNER_TEMP/fork-caches.tsv" ]; then
-            echo "No cache entries were created in this ref's scope during the run."
-            exit 0
-          fi
-          while IFS=$'\t' read -r id key; do
-            echo "Deleting cache ${id} (${key})"
-            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/caches/${id}"
-          done < "$RUNNER_TEMP/fork-caches.tsv"
