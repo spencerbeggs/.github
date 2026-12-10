@@ -383,11 +383,25 @@ jobs:
         if: always() && steps.create-checks.outcome == 'success'
         uses: actions/github-script@v9
         env:
+          JOB_STATUS: ${{ job.status }}
+          STEP_OUTCOME: ${{ steps.pr-title.outcome }}
           STARTED_AT: ${{ steps.pr-title.outputs.started_at }}
           COMPLETED_AT: ${{ steps.pr-title.outputs.completed_at }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
+            // A cancelled job still runs this step. Unless the check's own step
+            // finished first, its result is unknown, so report the check as
+            // cancelled rather than as a failure or a false pass.
+            if (process.env.JOB_STATUS === 'cancelled' && !['success', 'failure'].includes(process.env.STEP_OUTCOME)) {
+              await github.rest.checks.update({
+                owner: context.repo.owner, repo: context.repo.repo,
+                check_run_id: process.env.PR_TITLE_CHECK_ID,
+                status: 'completed', conclusion: 'cancelled', completed_at: new Date().toISOString(),
+                output: { title: 'Cancelled', summary: 'The validation run was cancelled before this check finished, usually because a newer commit superseded it.' }
+              });
+              return;
+            }
             const ok = '${{ steps.pr-title.outputs.exit_code }}' === '0';
             // Checks are created queued and marked in_progress by their Start step;
             // the final timing is the run step's own window. A step that never ran
@@ -429,11 +443,25 @@ jobs:
         if: always() && steps.create-checks.outcome == 'success'
         uses: actions/github-script@v9
         env:
+          JOB_STATUS: ${{ job.status }}
+          STEP_OUTCOME: ${{ steps.commitlint.outcome }}
           STARTED_AT: ${{ steps.commitlint.outputs.started_at }}
           COMPLETED_AT: ${{ steps.commitlint.outputs.completed_at }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
+            // A cancelled job still runs this step. Unless the check's own step
+            // finished first, its result is unknown, so report the check as
+            // cancelled rather than as a failure or a false pass.
+            if (process.env.JOB_STATUS === 'cancelled' && !['success', 'failure'].includes(process.env.STEP_OUTCOME)) {
+              await github.rest.checks.update({
+                owner: context.repo.owner, repo: context.repo.repo,
+                check_run_id: process.env.COMMITLINT_CHECK_ID,
+                status: 'completed', conclusion: 'cancelled', completed_at: new Date().toISOString(),
+                output: { title: 'Cancelled', summary: 'The validation run was cancelled before this check finished, usually because a newer commit superseded it.' }
+              });
+              return;
+            }
             const ok = '${{ steps.commitlint.outputs.exit_code }}' === '0';
             // Checks are created queued and marked in_progress by their Start step;
             // the final timing is the run step's own window. A step that never ran
@@ -475,11 +503,25 @@ jobs:
         if: always() && steps.create-checks.outcome == 'success'
         uses: actions/github-script@v9
         env:
+          JOB_STATUS: ${{ job.status }}
+          STEP_OUTCOME: ${{ steps.lint.outcome }}
           STARTED_AT: ${{ steps.lint.outputs.started_at }}
           COMPLETED_AT: ${{ steps.lint.outputs.completed_at }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
+            // A cancelled job still runs this step. Unless the check's own step
+            // finished first, its result is unknown, so report the check as
+            // cancelled rather than as a failure or a false pass.
+            if (process.env.JOB_STATUS === 'cancelled' && !['success', 'failure'].includes(process.env.STEP_OUTCOME)) {
+              await github.rest.checks.update({
+                owner: context.repo.owner, repo: context.repo.repo,
+                check_run_id: process.env.LINT_CHECK_ID,
+                status: 'completed', conclusion: 'cancelled', completed_at: new Date().toISOString(),
+                output: { title: 'Cancelled', summary: 'The validation run was cancelled before this check finished, usually because a newer commit superseded it.' }
+              });
+              return;
+            }
             const fs = require('fs');
             const ok = '${{ steps.lint.outputs.exit_code }}' === '0';
             let annotations = [];
@@ -560,11 +602,25 @@ jobs:
         if: always() && steps.create-checks.outcome == 'success'
         uses: actions/github-script@v9
         env:
+          JOB_STATUS: ${{ job.status }}
+          STEP_OUTCOME: ${{ steps.markdownlint.outcome }}
           STARTED_AT: ${{ steps.markdownlint.outputs.started_at }}
           COMPLETED_AT: ${{ steps.markdownlint.outputs.completed_at }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
+            // A cancelled job still runs this step. Unless the check's own step
+            // finished first, its result is unknown, so report the check as
+            // cancelled rather than as a failure or a false pass.
+            if (process.env.JOB_STATUS === 'cancelled' && !['success', 'failure'].includes(process.env.STEP_OUTCOME)) {
+              await github.rest.checks.update({
+                owner: context.repo.owner, repo: context.repo.repo,
+                check_run_id: process.env.MARKDOWNLINT_CHECK_ID,
+                status: 'completed', conclusion: 'cancelled', completed_at: new Date().toISOString(),
+                output: { title: 'Cancelled', summary: 'The validation run was cancelled before this check finished, usually because a newer commit superseded it.' }
+              });
+              return;
+            }
             const fs = require('fs');
             const ok = '${{ steps.markdownlint.outputs.exit_code }}' === '0';
             let annotations = [];
@@ -677,7 +733,7 @@ jobs:
       # cache is dropped and the next run on that lockfile starts cold.
       - name: Cap Vitest module cache
         id: vitest-cache-cap
-        if: always()
+        if: ${{ !cancelled() }}
         env:
           CACHE_DIR: ${{ steps.vitest-cache.outputs.path }}
           CAP_MB: "256"
@@ -696,7 +752,9 @@ jobs:
           fi
 
       - name: Save Vitest module cache
-        if: always() && steps.vitest-cache-cap.outputs.save == 'true'
+        # A cancelled run's cache is partial, and the run that superseded it is
+        # waiting on this job to finish; leave the save to that run.
+        if: ${{ !cancelled() && steps.vitest-cache-cap.outputs.save == 'true' }}
         uses: actions/cache/save@v6
         with:
           path: ${{ steps.vitest-cache.outputs.path }}
@@ -706,12 +764,26 @@ jobs:
         if: always() && steps.create-checks.outcome == 'success'
         uses: actions/github-script@v9
         env:
+          JOB_STATUS: ${{ job.status }}
+          STEP_OUTCOME: ${{ steps.test.outcome }}
           TEST_EXIT_CODE: ${{ steps.test.outputs.exit_code }}
           STARTED_AT: ${{ steps.test.outputs.started_at }}
           COMPLETED_AT: ${{ steps.test.outputs.completed_at }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
+            // A cancelled job still runs this step. Unless the check's own step
+            // finished first, its result is unknown, so report the check as
+            // cancelled rather than as a failure or a false pass.
+            if (process.env.JOB_STATUS === 'cancelled' && !['success', 'failure'].includes(process.env.STEP_OUTCOME)) {
+              await github.rest.checks.update({
+                owner: context.repo.owner, repo: context.repo.repo,
+                check_run_id: process.env.TEST_CHECK_ID,
+                status: 'completed', conclusion: 'cancelled', completed_at: new Date().toISOString(),
+                output: { title: 'Cancelled', summary: 'The validation run was cancelled before this check finished, usually because a newer commit superseded it.' }
+              });
+              return;
+            }
             const fs = require('fs');
             const ok = process.env.TEST_EXIT_CODE === '0';
 
@@ -868,6 +940,8 @@ jobs:
         if: always() && steps.create-checks.outcome == 'success'
         uses: actions/github-script@v9
         env:
+          JOB_STATUS: ${{ job.status }}
+          STEP_OUTCOME: ${{ steps.bats.outcome }}
           BATS_FILE_COUNT: ${{ steps.bats-files.outputs.count }}
           BATS_ENABLED: ${{ steps.runtime.outputs.bats-enabled }}
           BATS_EXIT_CODE: ${{ steps.bats.outputs.exit_code }}
@@ -876,6 +950,18 @@ jobs:
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
+            // A cancelled job still runs this step. Unless the check's own step
+            // finished first, its result is unknown, so report the check as
+            // cancelled rather than as a failure or a false pass.
+            if (process.env.JOB_STATUS === 'cancelled' && !['success', 'failure'].includes(process.env.STEP_OUTCOME)) {
+              await github.rest.checks.update({
+                owner: context.repo.owner, repo: context.repo.repo,
+                check_run_id: process.env.BATS_CHECK_ID,
+                status: 'completed', conclusion: 'cancelled', completed_at: new Date().toISOString(),
+                output: { title: 'Cancelled', summary: 'The validation run was cancelled before this check finished, usually because a newer commit superseded it.' }
+              });
+              return;
+            }
             const fs = require('fs');
             const count = parseInt(process.env.BATS_FILE_COUNT || '0', 10);
             const enabled = process.env.BATS_ENABLED === 'true';
