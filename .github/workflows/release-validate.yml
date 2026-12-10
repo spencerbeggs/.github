@@ -189,7 +189,7 @@ jobs:
                 repo: context.repo.repo,
                 head_sha: context.payload.pull_request.head.sha,
                 name: check.name,
-                status: 'in_progress'
+                status: 'queued'
               });
               core.exportVariable(check.env_key, data.id);
             }
@@ -353,6 +353,19 @@ jobs:
       - name: Fetch base branch
         run: git fetch origin ${{ github.base_ref }}
 
+      - name: Start PR Title Check
+        if: steps.create-checks.outcome == 'success'
+        continue-on-error: true
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            await github.rest.checks.update({
+              owner: context.repo.owner, repo: context.repo.repo,
+              check_run_id: process.env.PR_TITLE_CHECK_ID,
+              status: 'in_progress', started_at: new Date().toISOString()
+            });
+
       - name: Validate PR Title
         id: pr-title
         continue-on-error: true
@@ -361,21 +374,45 @@ jobs:
           PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
           set +e
+          echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           ${{ steps.pm.outputs.exec }} commitlint --config lib/configs/commitlint.config.ts <<< "$PR_TITLE"
           echo "exit_code=$?" >> $GITHUB_OUTPUT
+          echo "completed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - name: Update PR Title Check
         if: always() && steps.create-checks.outcome == 'success'
         uses: actions/github-script@v9
+        env:
+          STARTED_AT: ${{ steps.pr-title.outputs.started_at }}
+          COMPLETED_AT: ${{ steps.pr-title.outputs.completed_at }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
             const ok = '${{ steps.pr-title.outputs.exit_code }}' === '0';
+            // Checks are created queued and marked in_progress by their Start step;
+            // the final timing is the run step's own window. A step that never ran
+            // (skipped) closes with zero duration.
+            const completed_at = process.env.COMPLETED_AT || new Date().toISOString();
+            const timing = { started_at: process.env.STARTED_AT || completed_at, completed_at };
             await github.rest.checks.update({
               owner: context.repo.owner, repo: context.repo.repo,
               check_run_id: process.env.PR_TITLE_CHECK_ID,
+              ...timing,
               status: 'completed', conclusion: ok ? 'success' : 'failure',
               output: { title: ok ? 'Valid' : 'Invalid', summary: ok ? 'PR title follows conventional format' : 'PR title must follow conventional format' }
+            });
+
+      - name: Start Commitlint Check
+        if: steps.create-checks.outcome == 'success'
+        continue-on-error: true
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            await github.rest.checks.update({
+              owner: context.repo.owner, repo: context.repo.repo,
+              check_run_id: process.env.COMMITLINT_CHECK_ID,
+              status: 'in_progress', started_at: new Date().toISOString()
             });
 
       - name: Validate Commits
@@ -383,21 +420,45 @@ jobs:
         continue-on-error: true
         run: |
           set +e
+          echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           ${{ steps.pm.outputs.exec }} commitlint --from=origin/${{ github.base_ref }} --to=HEAD --config lib/configs/commitlint.config.ts
           echo "exit_code=$?" >> $GITHUB_OUTPUT
+          echo "completed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - name: Update Commitlint Check
         if: always() && steps.create-checks.outcome == 'success'
         uses: actions/github-script@v9
+        env:
+          STARTED_AT: ${{ steps.commitlint.outputs.started_at }}
+          COMPLETED_AT: ${{ steps.commitlint.outputs.completed_at }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
             const ok = '${{ steps.commitlint.outputs.exit_code }}' === '0';
+            // Checks are created queued and marked in_progress by their Start step;
+            // the final timing is the run step's own window. A step that never ran
+            // (skipped) closes with zero duration.
+            const completed_at = process.env.COMPLETED_AT || new Date().toISOString();
+            const timing = { started_at: process.env.STARTED_AT || completed_at, completed_at };
             await github.rest.checks.update({
               owner: context.repo.owner, repo: context.repo.repo,
               check_run_id: process.env.COMMITLINT_CHECK_ID,
+              ...timing,
               status: 'completed', conclusion: ok ? 'success' : 'failure',
               output: { title: ok ? 'Valid' : 'Invalid', summary: ok ? 'All commits follow conventional format' : 'Some commits do not follow format' }
+            });
+
+      - name: Start Lint Check
+        if: steps.create-checks.outcome == 'success'
+        continue-on-error: true
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            await github.rest.checks.update({
+              owner: context.repo.owner, repo: context.repo.repo,
+              check_run_id: process.env.LINT_CHECK_ID,
+              status: 'in_progress', started_at: new Date().toISOString()
             });
 
       - name: Run Biome Lint
@@ -405,12 +466,17 @@ jobs:
         continue-on-error: true
         run: |
           set +e
+          echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           biome ci . --reporter=github 2>&1 | tee /tmp/biome-output.txt
           echo "exit_code=${PIPESTATUS[0]}" >> $GITHUB_OUTPUT
+          echo "completed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - name: Update Lint Check
         if: always() && steps.create-checks.outcome == 'success'
         uses: actions/github-script@v9
+        env:
+          STARTED_AT: ${{ steps.lint.outputs.started_at }}
+          COMPLETED_AT: ${{ steps.lint.outputs.completed_at }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
@@ -450,9 +516,15 @@ jobs:
                 }
               }
             } catch (e) {}
+            // Checks are created queued and marked in_progress by their Start step;
+            // the final timing is the run step's own window. A step that never ran
+            // (skipped) closes with zero duration.
+            const completed_at = process.env.COMPLETED_AT || new Date().toISOString();
+            const timing = { started_at: process.env.STARTED_AT || completed_at, completed_at };
             await github.rest.checks.update({
               owner: context.repo.owner, repo: context.repo.repo,
               check_run_id: process.env.LINT_CHECK_ID,
+              ...timing,
               status: 'completed', conclusion: ok ? 'success' : 'failure',
               output: {
                 title: ok ? 'Passed' : `Failed (${annotations.length} issues)`,
@@ -461,17 +533,35 @@ jobs:
               }
             });
 
+      - name: Start Markdownlint Check
+        if: steps.create-checks.outcome == 'success'
+        continue-on-error: true
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            await github.rest.checks.update({
+              owner: context.repo.owner, repo: context.repo.repo,
+              check_run_id: process.env.MARKDOWNLINT_CHECK_ID,
+              status: 'in_progress', started_at: new Date().toISOString()
+            });
+
       - name: Run Markdownlint
         id: markdownlint
         continue-on-error: true
         run: |
           set +e
+          echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           ${{ steps.pm.outputs.exec }} markdownlint-cli2 --config './lib/configs/.markdownlint-cli2.jsonc' 2>&1 | tee /tmp/markdownlint-output.txt
           echo "exit_code=${PIPESTATUS[0]}" >> $GITHUB_OUTPUT
+          echo "completed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - name: Update Markdownlint Check
         if: always() && steps.create-checks.outcome == 'success'
         uses: actions/github-script@v9
+        env:
+          STARTED_AT: ${{ steps.markdownlint.outputs.started_at }}
+          COMPLETED_AT: ${{ steps.markdownlint.outputs.completed_at }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
@@ -494,9 +584,15 @@ jobs:
                 });
               }
             } catch (e) {}
+            // Checks are created queued and marked in_progress by their Start step;
+            // the final timing is the run step's own window. A step that never ran
+            // (skipped) closes with zero duration.
+            const completed_at = process.env.COMPLETED_AT || new Date().toISOString();
+            const timing = { started_at: process.env.STARTED_AT || completed_at, completed_at };
             await github.rest.checks.update({
               owner: context.repo.owner, repo: context.repo.repo,
               check_run_id: process.env.MARKDOWNLINT_CHECK_ID,
+              ...timing,
               status: 'completed', conclusion: ok ? 'success' : 'failure',
               output: {
                 title: ok ? 'Passed' : `Failed (${annotations.length} issues)`,
@@ -530,6 +626,19 @@ jobs:
           key: ${{ steps.vitest-cache.outputs.prefix }}${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: ${{ steps.vitest-cache.outputs.prefix }}
 
+      - name: Start Test Check
+        if: steps.create-checks.outcome == 'success'
+        continue-on-error: true
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            await github.rest.checks.update({
+              owner: context.repo.owner, repo: context.repo.repo,
+              check_run_id: process.env.TEST_CHECK_ID,
+              status: 'in_progress', started_at: new Date().toISOString()
+            });
+
       # `$GITHUB_STEP_SUMMARY` is one append-only file shared by every step in
       # the job, so "what did the test run write" is a byte range, not a file
       # of its own. Record the length before the run and slice off whatever was
@@ -548,6 +657,7 @@ jobs:
           VITEST_FS_MODULE_CACHE_PATH: ${{ steps.vitest-cache.outputs.path }}
         run: |
           set +e
+          echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           SUMMARY_BEFORE=0
           if [ -f "$GITHUB_STEP_SUMMARY" ]; then
             SUMMARY_BEFORE=$(wc -c < "$GITHUB_STEP_SUMMARY" | tr -d ' ')
@@ -555,6 +665,7 @@ jobs:
           ${{ steps.pm.outputs.name }} run ci:test
           TEST_EXIT=$?
           echo "exit_code=$TEST_EXIT" >> "$GITHUB_OUTPUT"
+          echo "completed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           : > "$RUNNER_TEMP/test-summary.md"
           if [ -f "$GITHUB_STEP_SUMMARY" ]; then
             tail -c "+$((SUMMARY_BEFORE + 1))" "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/test-summary.md"
@@ -596,6 +707,8 @@ jobs:
         uses: actions/github-script@v9
         env:
           TEST_EXIT_CODE: ${{ steps.test.outputs.exit_code }}
+          STARTED_AT: ${{ steps.test.outputs.started_at }}
+          COMPLETED_AT: ${{ steps.test.outputs.completed_at }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
@@ -629,9 +742,15 @@ jobs:
               text = `The test run appended nothing to the job summary. See the [job log](${detailsUrl}).`;
             }
 
+            // Checks are created queued and marked in_progress by their Start step;
+            // the final timing is the run step's own window. A step that never ran
+            // (skipped) closes with zero duration.
+            const completed_at = process.env.COMPLETED_AT || new Date().toISOString();
+            const timing = { started_at: process.env.STARTED_AT || completed_at, completed_at };
             await github.rest.checks.update({
               owner: context.repo.owner, repo: context.repo.repo,
               check_run_id: process.env.TEST_CHECK_ID,
+              ...timing,
               status: 'completed', conclusion: ok ? 'success' : 'failure',
               details_url: detailsUrl,
               output: {
@@ -668,12 +787,26 @@ jobs:
           echo "Discovered $COUNT BATS file(s)"
           tr '\0' '\n' < "$RUNNER_TEMP/bats-files.z"
 
+      - name: Start Shell Tests Check
+        if: steps.create-checks.outcome == 'success' && steps.bats-files.outputs.count != '0' && steps.runtime.outputs.bats-enabled == 'true'
+        continue-on-error: true
+        uses: actions/github-script@v9
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          script: |
+            await github.rest.checks.update({
+              owner: context.repo.owner, repo: context.repo.repo,
+              check_run_id: process.env.BATS_CHECK_ID,
+              status: 'in_progress', started_at: new Date().toISOString()
+            });
+
       - name: Run BATS
         id: bats
         if: steps.bats-files.outputs.count != '0' && steps.runtime.outputs.bats-enabled == 'true'
         continue-on-error: true
         run: |
           set +e
+          echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           # bats exits with a usage dump if --output names a directory that does
           # not already exist.
           mkdir -p "$RUNNER_TEMP/bats-report"
@@ -729,6 +862,7 @@ jobs:
           # The `+` expansion keeps an empty array safe on macOS's bash 3.2.
           bats ${JOBS_FLAGS[@]+"${JOBS_FLAGS[@]}"} --report-formatter junit --output "$RUNNER_TEMP/bats-report" "${FILES[@]}"
           echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          echo "completed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - name: Update Shell Tests Check
         if: always() && steps.create-checks.outcome == 'success'
@@ -737,6 +871,8 @@ jobs:
           BATS_FILE_COUNT: ${{ steps.bats-files.outputs.count }}
           BATS_ENABLED: ${{ steps.runtime.outputs.bats-enabled }}
           BATS_EXIT_CODE: ${{ steps.bats.outputs.exit_code }}
+          STARTED_AT: ${{ steps.bats.outputs.started_at }}
+          COMPLETED_AT: ${{ steps.bats.outputs.completed_at }}
         with:
           github-token: ${{ steps.app-token.outputs.token }}
           script: |
@@ -845,9 +981,15 @@ jobs:
               }
             }
 
+            // Checks are created queued and marked in_progress by their Start step;
+            // the final timing is the run step's own window. A step that never ran
+            // (skipped) closes with zero duration.
+            const completed_at = process.env.COMPLETED_AT || new Date().toISOString();
+            const timing = { started_at: process.env.STARTED_AT || completed_at, completed_at };
             await github.rest.checks.update({
               owner: context.repo.owner, repo: context.repo.repo,
               check_run_id: process.env.BATS_CHECK_ID,
+              ...timing,
               ...result
             });
 
@@ -932,6 +1074,7 @@ jobs:
               repo: context.repo.repo,
               check_run_id: process.env.CHECK_RUN_ID,
               status: 'in_progress',
+              started_at: new Date().toISOString(),
               output: {
                 title: 'Reviewing code...',
                 summary: 'Claude Code Review is analyzing the pull request changes.'
